@@ -2052,11 +2052,12 @@ fn yahoo_quote(symbol: &str, price: f64, time: i64) -> crate::models::Quote {
 fn finnhub_overlays_yahoo_and_falls_back() {
     use crate::finnhub::*;
     let (base, seen) = mock_finnhub();
-    let limiter = std::sync::Mutex::new(Limiter::default());
+    let live_state = std::sync::Mutex::new(Live::default());
+    let now = et_unix(2026, 12, 22, 11, 0); // 盤中
     let symbols: Vec<String> = ["AAPL", "^VIX", "NONE", "BRK-B", "NEWER"]
         .map(String::from)
         .to_vec();
-    let (live, notice) = fetch_live_at(&base, "goodkey1234", &symbols, &limiter);
+    let (live, notice) = fetch_live_at(&base, "goodkey1234", &symbols, &live_state, now);
     assert!(notice.is_none());
     assert!(live[0].is_some() && live[3].is_some());
     assert!(live[1].is_none(), "指數不送 Finnhub");
@@ -2101,15 +2102,16 @@ fn finnhub_overlays_yahoo_and_falls_back() {
 fn finnhub_auth_and_rate_limit_handling() {
     use crate::finnhub::*;
     let (base, seen) = mock_finnhub();
-    let limiter = std::sync::Mutex::new(Limiter::default());
+    let live_state = std::sync::Mutex::new(Live::default());
+    let now = et_unix(2026, 12, 22, 11, 0); // 盤中
     let one = |s: &str| vec![s.to_string()];
-    let (live, notice) = fetch_live_at(&base, "wrongkey1234", &one("AAPL"), &limiter);
+    let (live, notice) = fetch_live_at(&base, "wrongkey1234", &one("AAPL"), &live_state, now);
     assert!(live[0].is_none() && notice.unwrap().contains("失效"));
     // 429 後冷卻，不再送出請求
-    let (_, notice) = fetch_live_at(&base, "goodkey1234", &one("LIMIT"), &limiter);
+    let (_, notice) = fetch_live_at(&base, "goodkey1234", &one("LIMIT"), &live_state, now);
     assert!(notice.unwrap().contains("額度"));
     let before = seen.lock().unwrap().len();
-    let (live, notice) = fetch_live_at(&base, "goodkey1234", &one("AAPL"), &limiter);
+    let (live, notice) = fetch_live_at(&base, "goodkey1234", &one("AAPL"), &live_state, now);
     assert!(live[0].is_none() && notice.is_none());
     assert_eq!(seen.lock().unwrap().len(), before);
 
@@ -2131,10 +2133,10 @@ fn finnhub_limiter_stays_under_quota() {
     let mut l = Limiter::default();
     let t = Instant::now();
     let at = |s: u64| t + Duration::from_secs(s);
-    assert_eq!(l.take(25, t), 25);
-    assert_eq!(l.take(25, at(30)), 25);
-    assert_eq!(l.take(25, at(45)), 0, "一分鐘內滿 50 次");
-    assert_eq!(l.take(25, at(60)), 25, "舊的過期後釋出");
+    assert_eq!(l.take(15, t), 15);
+    assert_eq!(l.take(15, at(30)), 15);
+    assert_eq!(l.take(15, at(45)), 0, "一分鐘內滿 30 次");
+    assert_eq!(l.take(15, at(60)), 15, "舊的過期後釋出");
     l.block(at(60));
     assert_eq!(l.take(1, at(100)), 0);
     assert_eq!(l.take(1, at(121)), 1);
@@ -2149,4 +2151,85 @@ fn finnhub_key_isolated_from_generic_settings() {
     assert!(db.set_setting("finnhub_api_key", "x").is_err());
     db.set_finnhub_key(None).unwrap();
     assert_eq!(db.finnhub_key().unwrap(), None);
+}
+
+/// 清單超過單輪上限時輪流更新，已有的即時價沿用，不會整批退回 Yahoo
+#[test]
+fn finnhub_rotates_and_reuses_cache() {
+    use crate::finnhub::*;
+    let (base, seen) = mock_finnhub();
+    let state = std::sync::Mutex::new(Live::default());
+    let symbols: Vec<String> = (0..22).map(|i| format!("S{i}")).collect();
+    let count = |l: &[Option<LiveQuote>]| l.iter().flatten().count();
+    let now = et_unix(2026, 12, 22, 11, 0);
+    let (l, _) = fetch_live_at(&base, "goodkey1234", &symbols, &state, now);
+    assert_eq!(count(&l), 15);
+    let (l, _) = fetch_live_at(&base, "goodkey1234", &symbols, &state, now + 30);
+    assert_eq!(count(&l), 22, "第二輪補齊其餘 7 檔");
+    let hits = |s: &str| {
+        let pat = format!("symbol={s} ");
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains(&pat))
+            .count()
+    };
+    assert_eq!(
+        (hits("S0"), hits("S21"), hits("S14")),
+        (2, 1, 1),
+        "第一檔每輪更新"
+    );
+    // 額度用完：沿用上次結果，不送請求
+    let sent = seen.lock().unwrap().len();
+    assert_eq!(sent, 30);
+    let (l, notice) = fetch_live_at(&base, "goodkey1234", &symbols, &state, now + 45);
+    assert_eq!(count(&l), 22);
+    assert!(notice.is_none());
+    assert_eq!(seen.lock().unwrap().len(), sent);
+}
+
+/// 休市期間抓過一次就不再耗額度；開盤或新的收盤後才重抓
+#[test]
+fn finnhub_does_not_poll_while_market_closed() {
+    use crate::finnhub::*;
+    let (base, seen) = mock_finnhub();
+    let one = vec!["AAPL".to_string()];
+    let calls = |state: &std::sync::Mutex<Live>, now: i64| {
+        let before = seen.lock().unwrap().len();
+        let (l, _) = fetch_live_at(&base, "goodkey1234", &one, state, now);
+        assert!(l[0].is_some());
+        seen.lock().unwrap().len() - before
+    };
+    let state = std::sync::Mutex::new(Live::default());
+    assert_eq!(calls(&state, et_unix(2026, 12, 21, 16, 2)), 1);
+    assert_eq!(
+        calls(&state, et_unix(2026, 12, 21, 16, 6)),
+        1,
+        "收盤價定案前再確認"
+    );
+    assert_eq!(calls(&state, et_unix(2026, 12, 21, 19, 0)), 0);
+    assert_eq!(calls(&state, et_unix(2026, 12, 22, 7, 30)), 0, "隔日盤前");
+    assert_eq!(calls(&state, et_unix(2026, 12, 22, 9, 30)), 1, "開盤");
+    assert_eq!(calls(&state, et_unix(2026, 12, 22, 9, 31)), 1);
+}
+
+/// 盤中不可用過舊的即時價蓋掉 Yahoo 較新的價格
+#[test]
+fn finnhub_stale_price_does_not_override_newer_yahoo() {
+    use crate::finnhub::*;
+    let t = et_unix(2026, 12, 22, 11, 0);
+    let live = LiveQuote {
+        price: 110.0,
+        prev_close: Some(100.0),
+        day_high: None,
+        day_low: None,
+        time: Some(t),
+    };
+    let applied = |yahoo_time: i64| {
+        let mut q = yahoo_quote("AAPL", 105.0, yahoo_time);
+        apply(&mut q, &live);
+        q.realtime
+    };
+    assert!(applied(t - 900) && applied(t + 60));
+    assert!(!applied(t + 120));
 }

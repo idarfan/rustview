@@ -60,7 +60,7 @@ pub(crate) fn client() -> Result<&'static reqwest::blocking::Client> {
     Ok(CLIENT.get_or_init(|| built))
 }
 
-fn now_unix() -> i64 {
+pub(crate) fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

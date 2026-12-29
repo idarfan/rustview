@@ -3,19 +3,22 @@
 //! API 核對（2026-12-29，官方 swagger.json 與文件）：
 //! - Base URL：https://finnhub.io/api/v1，金鑰放 `X-Finnhub-Token` 標頭（不進網址，避免外洩到錯誤訊息）
 //! - `/quote`：美股即時報價，未標示付費；`/stock/candle`、`/stock/bidask` 為付費，故不使用
-//! - 超量回 429，另有每秒 30 次上限；免費方案每分鐘額度文件未明載，保守自限每分鐘 50 次
+//! - 超量回 429，另有每秒 30 次上限；免費方案每分鐘額度文件未明載。金鑰常與其他程式共用，
+//!   故自限每分鐘 30 次，並以快取＋輪流更新撐住整份清單
+//! - 盤前盤後 `c` 仍是正規盤收盤價，不會變動（2026-12-29 盤前實測），收盤後抓一次即可
 //! - 查無代號回 200 且各欄為 0
+use crate::eastern;
 use crate::models::Quote;
 use anyhow::{anyhow, Result};
 use serde_json::Value;
-use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 const BASE: &str = "https://finnhub.io/api/v1";
-const MAX_PER_MINUTE: usize = 50;
-/// 單輪上限：每 30 秒刷新一輪，兩輪合計不超過每分鐘額度，來源才不會忽有忽無
-const MAX_PER_BATCH: usize = 25;
+const MAX_PER_MINUTE: usize = 30;
+/// 單輪上限：前端每 30 秒刷新一輪，兩輪合計不超過每分鐘額度
+const MAX_PER_BATCH: usize = 15;
 const COOLDOWN: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -55,10 +58,31 @@ impl Limiter {
     }
 }
 
-static LIMITER: Mutex<Limiter> = Mutex::new(Limiter {
-    calls: VecDeque::new(),
-    blocked_until: None,
-});
+/// 限流狀態與每檔最近一次結果（None = Finnhub 查無此檔）
+#[derive(Default)]
+pub(crate) struct Live {
+    pub(crate) limiter: Limiter,
+    cache: HashMap<String, (Option<LiveQuote>, i64)>,
+}
+
+static LIVE: LazyLock<Mutex<Live>> = LazyLock::new(Mutex::default);
+
+/// 最近一次正規盤收盤的時間
+fn last_regular_close(now: i64) -> Option<i64> {
+    let today = eastern::to_eastern(now).days;
+    (0..10).find_map(|back| {
+        let day = today - back;
+        let close = eastern::eastern_to_unix(day, eastern::regular_session_close_secs(day)?);
+        (close <= now).then_some(close)
+    })
+}
+
+/// 休市期間價格不變：收盤（留 5 分鐘讓收盤價定案）之後抓過就不必再抓
+fn needs_fetch(fetched_at: Option<i64>, now: i64) -> bool {
+    let Some(at) = fetched_at else { return true };
+    crate::yahoo::is_regular_session(now)
+        || last_regular_close(now).is_none_or(|close| at < close + 300)
+}
 
 /// Yahoo 代號 → Finnhub 代號；指數不支援回 None。類股 BRK-B → BRK.B。
 pub fn to_finnhub_symbol(symbol: &str) -> Option<String> {
@@ -95,13 +119,20 @@ pub fn parse_quote(v: &Value) -> Option<LiveQuote> {
     })
 }
 
-/// 兩個來源記錄同一筆收盤價的時間會差幾十秒；差距在此範圍內視為同時
-const SAME_TIME_SECS: i64 = 300;
+/// 即時價可比 Yahoo 早多少秒仍採用：盤中只容許輪流更新的一輪（60 秒）；
+/// 收盤後兩邊記錄同一筆收盤價的時間會差幾十秒到數分鐘
+fn allowed_lag(yahoo_time: i64) -> i64 {
+    if crate::yahoo::is_regular_session(yahoo_time) {
+        60
+    } else {
+        300
+    }
+}
 
 /// 把即時價套到 Yahoo 報價上；即時價明顯比 Yahoo 舊時不套用。名稱、成交量、延長時段價仍取自 Yahoo。
 pub fn apply(quote: &mut Quote, live: &LiveQuote) {
     if let (Some(a), Some(b)) = (live.time, quote.market_time) {
-        if a + SAME_TIME_SECS < b {
+        if a + allowed_lag(b) < b {
             return;
         }
     }
@@ -155,59 +186,79 @@ pub(crate) fn check_key_at(base: &str, key: &str) -> Result<()> {
     }
 }
 
-/// 抓一批即時價。回（與輸入等長的結果, 要告知使用者的問題）；沒抓到的由呼叫端沿用 Yahoo。
+/// 取一批即時價。回（與輸入等長的結果, 要告知使用者的問題）。
+/// 額度不夠時先更新第一檔（目前圖表）與最久沒更新的，其餘用上次結果；
+/// 上次結果是否已過時由 `apply` 與 Yahoo 的時間比較決定。
 pub fn fetch_live(key: &str, symbols: &[String]) -> (Vec<Option<LiveQuote>>, Option<String>) {
-    fetch_live_at(BASE, key, symbols, &LIMITER)
+    fetch_live_at(BASE, key, symbols, &LIVE, crate::yahoo::now_unix())
 }
 pub(crate) fn fetch_live_at(
     base: &str,
     key: &str,
     symbols: &[String],
-    limiter: &Mutex<Limiter>,
+    live: &Mutex<Live>,
+    now: i64,
 ) -> (Vec<Option<LiveQuote>>, Option<String>) {
-    let mut out = vec![None; symbols.len()];
-    let mut jobs: Vec<(usize, String)> = symbols
-        .iter()
-        .enumerate()
-        .filter_map(|(i, s)| Some((i, to_finnhub_symbol(s)?)))
-        .take(MAX_PER_BATCH)
-        .collect();
-    let lock = || limiter.lock().unwrap_or_else(|e| e.into_inner());
-    let granted = lock().take(jobs.len(), Instant::now());
-    jobs.truncate(granted);
+    let lock = || live.lock().unwrap_or_else(|e| e.into_inner());
+    let jobs: Vec<(String, String)> = {
+        let mut state = lock();
+        let mut jobs: Vec<(usize, i64, &String, String)> = symbols
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let at = state.cache.get(s).map(|(_, at)| *at);
+                needs_fetch(at, now).then_some((i, at.unwrap_or(0), s, to_finnhub_symbol(s)?))
+            })
+            .collect();
+        jobs.sort_by_key(|(i, at, ..)| (*i != 0, *at, *i));
+        let want = jobs.len().min(MAX_PER_BATCH);
+        let granted = state.limiter.take(want, Instant::now());
+        jobs.into_iter()
+            .take(granted)
+            .map(|(_, _, s, f)| (s.clone(), f))
+            .collect()
+    };
+    let mut notice = None;
     for batch in jobs.chunks(8) {
         let results: Vec<_> = std::thread::scope(|scope| {
             let handles: Vec<_> = batch
                 .iter()
-                .map(|(i, s)| (*i, scope.spawn(move || fetch_one(base, key, s))))
+                .map(|(s, f)| (s, scope.spawn(move || fetch_one(base, key, f))))
                 .collect();
             handles
                 .into_iter()
-                .map(|(i, h)| {
+                .map(|(s, h)| {
                     let failed = Err(FetchError::Other("執行緒失敗".into()));
-                    (i, h.join().unwrap_or(failed))
+                    (s, h.join().unwrap_or(failed))
                 })
                 .collect()
         });
-        let mut stop = None;
-        for (i, r) in results {
+        for (s, r) in results {
             match r {
-                Ok(v) => out[i] = parse_quote(&v),
+                Ok(v) => {
+                    lock().cache.insert(s.clone(), (parse_quote(&v), now));
+                }
                 Err(FetchError::Auth) => {
-                    stop = Some("Finnhub 金鑰已失效，報價改用 Yahoo；請到選單重新設定")
+                    let msg = "Finnhub 金鑰已失效，報價改用 Yahoo；請重新設定";
+                    return (vec![None; symbols.len()], Some(msg.to_string()));
                 }
                 Err(FetchError::RateLimited) => {
-                    lock().block(Instant::now());
-                    stop = stop.or(Some("Finnhub 超過使用額度，報價暫時改用 Yahoo"));
+                    lock().limiter.block(Instant::now());
+                    notice = Some("Finnhub 額度暫時用完（可能有其他程式共用金鑰），稍後自動恢復");
                 }
-                Err(FetchError::Other(_)) => {} // 個別失敗由 Yahoo 補上
+                Err(FetchError::Other(_)) => {} // 個別失敗沿用上次結果或 Yahoo
             }
         }
-        if let Some(msg) = stop {
-            return (out, Some(msg.to_string()));
+        if notice.is_some() {
+            break;
         }
     }
-    (out, None)
+    let state = lock();
+    let out = symbols
+        .iter()
+        .map(|s| state.cache.get(s).and_then(|(q, _)| *q))
+        .collect();
+    (out, notice.map(String::from))
 }
 
 /// Watchlist 報價：Yahoo 整批為底，有金鑰時疊上 Finnhub 即時價；任一來源失效都還有另一個。

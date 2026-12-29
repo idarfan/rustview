@@ -11,7 +11,7 @@
 | --- | --- | --- |
 | K 線 | Yahoo `v8/finance/chart` | `range=max` 會把月線降成季線，須用 `period1`／`period2`；30 分線抓 58 個交易日，作為長週期指標的暖身資料 |
 | 報價、昨收 | Yahoo `v7/finance/spark` | 一次最多 20 檔；`range=1d` 的 `chartPreviousClose` 才是昨收；不存在的代號會直接從結果消失 |
-| 即時現價（選用） | Finnhub `/quote` | 金鑰放標頭；自限每分鐘 50 次、每輪 25 檔；429 冷卻 60 秒；較舊的價格不覆蓋較新的 |
+| 即時現價（選用） | Finnhub `/quote` | 金鑰放標頭；自限每分鐘 30 次、每輪 15 檔，輪流更新並沿用快取；休市只抓一次；429 冷卻 60 秒；較舊的價格不覆蓋較新的 |
 | 搜尋 | Yahoo `v1/finance/search` | 只留美股交易所與指數 |
 | 股利 | chart API `events=div` | 只有歷史，下次除息為推估 |
 | 公司 logo | TradingView | 代號須完全相符才採用；成功快取 30 天，查無快取 1 小時 |

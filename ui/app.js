@@ -89,6 +89,7 @@ const state = {
   watchlists: [], // [{id,name,symbols}] v0.1.1 多份清單
   activeListId: null,
   quotes: new Map(),
+  quoteNotice: "", // 即時來源目前的問題
   quotesFailed: false, // 最近一次報價失敗：沒有舊價的列顯示失敗，不停在「載入中」
   prevPrices: new Map(),
   sortKey: null,
@@ -1782,7 +1783,8 @@ async function refreshQuotes(opts = {}) {
     if (seq !== state.seq.quotes) return;
     refreshResult("報價自動刷新失敗", null);
     state.quotesFailed = false;
-    if (notice) softError("即時報價", notice);
+    state.quoteNotice = notice || "";
+    if (notice?.includes("失效")) softError("即時報價", notice); // 額度問題會自行恢復，只寫在來源提示
     for (const q of quotes) {
       // 這輪退回 Yahoo 而拿到較舊的價格時保留原價，避免價格倒退、誤觸提醒
       const old = state.quotes.get(q.symbol);
@@ -1823,6 +1825,7 @@ function renderQuoteSource() {
   const { live, text } = quoteSource();
   $("wl-source").textContent = text;
   $("wl-source").classList.toggle("live", live > 0);
+  $("wl-source").title = state.quoteNotice || "報價來源（點擊設定）";
 }
 
 /* v0.1.6 Watchlist 拖曳重排狀態（整列拖曳，邊緣自動捲動） */
@@ -3132,7 +3135,7 @@ async function openFinnhubDialog() {
   try {
     const on = await invoke("finnhub_key_status");
     $("finnhub-status").textContent = on
-      ? `金鑰已設定。目前清單報價來源：${quoteSource().text || "載入中"}`
+      ? `金鑰已設定。目前清單報價來源：${quoteSource().text || "載入中"}${state.quoteNotice ? `。${state.quoteNotice}` : ""}`
       : "尚未設定金鑰，現價使用 Yahoo（可能延遲）";
     $("finnhub-remove").classList.toggle("hidden", !on);
   } catch (e) { $("finnhub-status").textContent = `狀態讀取失敗：${e}`; }
