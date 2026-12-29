@@ -1,0 +1,10 @@
+target/
+src-tauri/gen/
+/Cargo.lock
+node_modules/
+*.db
+*.db-*
+.env*
+.claude/
+.DS_Store
+Thumbs.db

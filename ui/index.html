@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>RustView</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header id="toolbar">
+  <button id="btn-menu" class="icon-btn" data-icon="menu" title="選單"></button>
+  <span class="tb-sep"></span>
+  <button id="btn-symbol" class="tb-symbol" title="搜尋代號"><span data-icon="search"></span><b id="tb-symbol-text">—</b></button>
+  <button id="btn-compare" class="icon-btn" data-icon="plusCircle" title="比較代號"></button>
+  <span class="tb-sep"></span>
+  <button id="btn-interval" class="tb-text" title="週期">30m</button>
+  <span class="tb-sep"></span>
+  <button id="btn-chart-type" class="icon-btn" title="圖型"></button>
+  <span class="tb-sep"></span>
+  <button id="btn-indicators" class="tb-text" title="指標"><span data-icon="indicators"></span>指標</button>
+  <span class="tb-sep"></span>
+  <button id="btn-alert" class="tb-text" title="新增到價提醒"><span data-icon="alarm"></span>提醒</button>
+  <button id="btn-replay" class="tb-text" title="Bar Replay"><span data-icon="replay"></span>回放</button>
+  <span class="tb-sep"></span>
+  <button id="btn-undo" class="icon-btn" data-icon="undo" title="復原（Ctrl+Z）"></button>
+  <button id="btn-redo" class="icon-btn" data-icon="redo" title="重做（Ctrl+Y）"></button>
+  <span class="tb-spacer"></span>
+  <button id="btn-layout-count" class="icon-btn" title="多圖版面"></button>
+  <span class="tb-sep"></span>
+  <button id="btn-layout-save" class="tb-text" title="儲存目前版面"><span id="layout-name">Unnamed</span><small>儲存</small></button>
+  <button id="btn-layout-menu" class="icon-btn narrow" data-icon="chevron" title="管理版面"></button>
+  <span class="tb-sep"></span>
+  <button id="btn-screenshot" class="icon-btn" data-icon="camera" title="圖表截圖（PNG）"></button>
+</header>
+
+<main id="main">
+  <nav id="draw-tools" aria-label="畫線工具">
+    <button data-tool="cursor" class="tool active" data-icon="cross" title="十字線"></button>
+    <button data-tool="trendline" class="tool" data-icon="trendline" title="趨勢線"></button>
+    <button data-tool="ray" class="tool" data-icon="ray" title="射線"></button>
+    <button data-tool="hline" class="tool" data-icon="hline" title="水平線"></button>
+    <button data-tool="fib" class="tool" data-icon="fib" title="斐波那契回撤"></button>
+    <button data-tool="rect" class="tool" data-icon="rect" title="矩形"></button>
+    <span class="tool-sep"></span>
+    <button id="tool-trash" data-icon="trash" title="移除畫線"></button>
+  </nav>
+
+  <section id="center">
+    <div id="grid"></div>
+    <div id="replay-bar" class="hidden">
+      <button id="replay-pick" class="tb-text" title="在圖上點選起點">選起點</button>
+      <span class="tb-sep"></span>
+      <button id="replay-play" class="icon-btn" title="播放／暫停"></button>
+      <button id="replay-step" class="icon-btn" data-icon="step" title="前進一根"></button>
+      <span class="tb-sep"></span>
+      <span id="replay-info" class="muted"></span>
+      <button id="replay-exit" class="icon-btn" data-icon="close" title="退出回放"></button>
+    </div>
+    <div id="bottom-bar">
+      <span id="range-btns"></span>
+      <span id="clock" title="美東時間（夏令 UTC-4／冬令 UTC-5）"></span>
+    </div>
+  </section>
+
+  <div id="right-resizer" title="拖曳調整寬度"></div>
+  <aside id="right">
+    <div id="tab-watchlist" class="right-tab">
+      <section id="watchlist-box">
+        <div class="panel-head">
+          <button id="wl-title" class="panel-title"><span id="wl-title-text">Watchlist</span><span data-icon="chevron"></span></button>
+          <span class="tb-spacer"></span>
+          <button id="wl-add-btn" class="icon-btn" data-icon="plus" title="新增代號"></button>
+          <button id="wl-more" class="icon-btn" data-icon="more" title="清單設定"></button>
+        </div>
+        <div id="wl-scroll">
+          <table id="watchlist">
+            <thead><tr>
+              <th data-sort="symbol">Symbol</th>
+              <th data-sort="price">Last</th>
+              <th data-sort="change">Chg</th>
+              <th data-sort="change_pct">Chg%</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+      <div id="wl-splitter" title="拖曳調整高度"></div>
+      <section id="detail-box">
+        <div id="detail-head">
+          <span id="detail-icon"></span>
+          <div><div id="detail-name">—</div><div id="detail-sub" class="muted"></div></div>
+        </div>
+        <div id="detail-chips"></div>
+        <div id="detail-price"></div>
+        <div id="detail-updated" class="muted"></div>
+        <div id="detail-ranges"></div>
+        <h3>關鍵數據</h3>
+        <table id="detail-table" class="kv"></table>
+        <h3>股利</h3>
+        <div id="dividend-body" class="muted">載入中…</div>
+        <h3>技術分析</h3>
+        <div id="ta-periods"></div>
+        <div id="gauges"></div>
+        <button id="ta-more" class="pill">More technicals</button>
+        <div id="ta-detail" class="hidden">
+          <h4>震盪指標</h4>
+          <table id="osc-table" class="ta-table"></table>
+          <h4>移動平均</h4>
+          <table id="ma-table" class="ta-table"></table>
+          <h4>樞軸點</h4>
+          <div class="pivot-scroll"><table id="pivot-table" class="ta-table"></table></div>
+          <div id="pivot-note" class="muted"></div>
+        </div>
+        <div id="ta-note" class="muted"></div>
+      </section>
+    </div>
+    <div id="tab-alerts" class="right-tab hidden">
+      <div class="panel-head">
+        <span class="panel-title">提醒</span>
+        <span class="tb-spacer"></span>
+        <button id="alerts-add" class="icon-btn" data-icon="plus" title="新增到價提醒"></button>
+      </div>
+      <div id="alerts-list"></div>
+    </div>
+  </aside>
+  <nav id="right-bar" aria-label="側邊面板">
+    <button data-tab="watchlist" class="tool" data-icon="list" title="Watchlist 與詳情"></button>
+    <button data-tab="alerts" class="tool" data-icon="alarm" title="提醒"></button>
+  </nav>
+</main>
+
+<div id="menu" class="hidden" role="menu"></div>
+
+<div id="search-dialog" class="modal hidden">
+  <div class="modal-card search-card">
+    <div class="modal-head"><h3 id="search-title">搜尋代號</h3><button class="icon-btn" data-icon="close" data-close title="關閉"></button></div>
+    <div class="search-line"><span data-icon="search"></span><input id="search-input" type="text" placeholder="代號或公司名" autocomplete="off" spellcheck="false"></div>
+    <div id="search-results"></div>
+  </div>
+</div>
+
+<div id="indicators-dialog" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-head"><h3>指標</h3><button class="icon-btn" data-icon="close" data-close title="關閉"></button></div>
+    <div id="indicators-panel"></div>
+  </div>
+</div>
+
+<div id="alert-dialog" class="modal hidden">
+  <div class="modal-card small">
+    <div class="modal-head"><h3>新增到價提醒</h3><button class="icon-btn" data-icon="close" data-close title="關閉"></button></div>
+    <label>代號 <input id="alert-symbol" type="text"></label>
+    <label>條件
+      <select id="alert-direction">
+        <option value="above">上穿</option>
+        <option value="below">下穿</option>
+      </select>
+    </label>
+    <label>價格 <input id="alert-price" type="number" step="0.01"></label>
+    <div class="modal-btns"><button data-close>取消</button><button id="alert-save" class="primary">建立</button></div>
+  </div>
+</div>
+
+<div id="ask-dialog" class="modal hidden">
+  <div class="modal-card small">
+    <h3 id="ask-title"></h3>
+    <input id="ask-input" type="text" maxlength="40">
+    <div class="modal-btns"><button id="ask-cancel">取消</button><button id="ask-ok" class="primary">確定</button></div>
+  </div>
+</div>
+
+<div id="toasts"></div>
+
+<script src="vendor/lightweight-charts/lightweight-charts.standalone.production.js"></script>
+<script src="pure.js"></script>
+<script src="icons.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+[package]
+name = "rustview_core"
+version = "0.2.0"
+edition = "2021"
+description = "RustView core: US stock chart data (Yahoo Finance), indicators, technical rating gauges, SQLite persistence. UI in src-tauri (Tauri 2)"
+
+[lib]
+name = "rustview_core"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1.0"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots", "json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
