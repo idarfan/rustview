@@ -1,6 +1,6 @@
 [package]
 name = "rustview_core"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "RustView core: US stock chart data (Yahoo Finance), indicators, technical rating gauges, SQLite persistence. UI in src-tauri (Tauri 2)"
 

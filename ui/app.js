@@ -89,6 +89,7 @@ const state = {
   watchlists: [], // [{id,name,symbols}] v0.1.1 多份清單
   activeListId: null,
   quotes: new Map(),
+  quotesFailed: false, // 最近一次報價失敗：沒有舊價的列顯示失敗，不停在「載入中」
   prevPrices: new Map(),
   sortKey: null,
   sortAsc: true,
@@ -502,6 +503,13 @@ class BandFillSeries {
   defaultOptions() { return {}; }
   zOrder() { return "bottom"; }
 }
+/* 現價：報價與圖表資料取較新者，圖表、圖例、詳情一致 */
+function livePrice(meta) {
+  const q = state.quotes.get(meta.symbol);
+  return q && !q.error && q.price && !(q.market_time < meta.market_time)
+    ? { price: q.price, prev: q.prev_close ?? meta.prev_close, time: q.market_time, realtime: q.realtime }
+    : { price: meta.price, prev: meta.prev_close, time: meta.market_time, realtime: false };
+}
 function bandValueAt(points, time) {
   // points 已依 time 排序；找 time 當根或之前最後一筆
   if (!points?.length || time === null || time === undefined) return null;
@@ -820,9 +828,10 @@ class Cell {
     const cs = this.displayCandles();
     const last = cs[cs.length - 1];
     if (!last) return;
-    const price = replaying ? last.close : (m.price ?? last.close);
+    const now = livePrice(m);
+    const price = replaying ? last.close : (now.price ?? last.close);
     const baseline = replaying
-      ? (cs.length > 1 ? cs[cs.length - 2].close : null) : m.prev_close;
+      ? (cs.length > 1 ? cs[cs.length - 2].close : null) : now.prev;
     const chg = baseline ? price - baseline : null;
     const color = chg === null || Math.round(chg * 100) === 0
       ? "#787b86" : chg > 0 ? UP : DOWN;
@@ -856,8 +865,9 @@ class Cell {
     const replaying = state.replay.active && this.index === 0;
     // 最後一根（非回放）用現價對昨收；歷史根與回放對前一根
     const live = idx === cs.length - 1 && !replaying;
-    const price = live ? (m.price ?? candle.close) : candle.close;
-    const baseline = live ? m.prev_close : idx > 0 ? cs[idx - 1].close : null;
+    const now = livePrice(m);
+    const price = live ? (now.price ?? candle.close) : candle.close;
+    const baseline = live ? now.prev : idx > 0 ? cs[idx - 1].close : null;
     const chg = baseline ? price - baseline : null;
     const chgPct = baseline ? (chg / baseline) * 100 : null;
     const chgDisp = Pure.changeDisplay(chg);
@@ -1602,7 +1612,7 @@ async function addToWatchlist(rawSymbol) {
   state.addingSymbols.add(flightKey);
   try {
     // 先驗證存在（別名已正規化，如 VIX -> ^VIX）
-    const quotes = await invoke("fetch_quotes", { symbols: [sym] });
+    const { quotes } = await invoke("fetch_quotes", { symbols: [sym] });
     const q = quotes.find((x) => x.symbol === sym) || quotes[0];
     if (!q || q.error || q.price === null || q.price === undefined) {
       toast(`查無 ${sym} 報價，未加入 Watchlist（代號可能不存在或已下市）`, true);
@@ -1759,18 +1769,24 @@ function renderDividend(info) {
 
 /* ---------- Watchlist ---------- */
 async function refreshQuotes(opts = {}) {
-  // F9：抓取清單 = Watchlist ∪ 啟用中提醒代號
+  // 目前圖表、提醒、Watchlist；即時來源每輪有上限，依此順序優先
   const symbols = [...new Set([
-    ...state.watchlist,
+    ...state.cells.filter((c) => c.data).map((c) => c.symbol),
     ...state.alerts.filter((a) => a.active).map((a) => a.symbol),
+    ...state.watchlist,
   ])];
   if (!symbols.length) { renderWatchlist(); return; }
   const seq = ++state.seq.quotes; // B2
   try {
-    const quotes = await invoke("fetch_quotes", { symbols });
+    const { quotes, notice } = await invoke("fetch_quotes", { symbols });
     if (seq !== state.seq.quotes) return;
     refreshResult("報價自動刷新失敗", null);
+    state.quotesFailed = false;
+    if (notice) softError("即時報價", notice);
     for (const q of quotes) {
+      // 這輪退回 Yahoo 而拿到較舊的價格時保留原價，避免價格倒退、誤觸提醒
+      const old = state.quotes.get(q.symbol);
+      if (old?.price && !q.error && old.market_time > q.market_time) continue;
       state.quotes.set(q.symbol, q);
       // v0.1.1：回放中不更新提醒基準，穿越不被消耗，退出回放首次刷新仍觸發
       if (!state.replay.active) {
@@ -1788,6 +1804,8 @@ async function refreshQuotes(opts = {}) {
     }
   } catch (e) {
     if (seq !== state.seq.quotes) return;
+    state.quotesFailed = true;
+    renderWatchlist();
     if (opts.silent) refreshResult("報價自動刷新失敗", e);
     else toast(`報價刷新失敗：${e}`, true);
   }
@@ -1919,7 +1937,7 @@ function renderWatchlist() {
   if (wlDrag?.active) return; // 拖曳中刷新不重繪，保住拖曳列與落點
   updateWlSortUi();
   const tbody = document.querySelector("#watchlist tbody");
-  let rows = state.watchlist.map((s) => state.quotes.get(s) || { symbol: s, error: "載入中" });
+  let rows = state.watchlist.map((s) => state.quotes.get(s) || { symbol: s, error: state.quotesFailed ? "報價讀取失敗" : "載入中" });
   if (state.bookmarkFilter !== "all") {
     rows = rows.filter((q) => state.bookmarkFilter === "none"
       ? !state.bookmarks[q.symbol]
@@ -1951,7 +1969,7 @@ function renderWatchlist() {
       : "無書籤（點擊加上紅色書籤，再點循環切換顏色）";
     const hasQuote = !q.error && q.price !== null && q.price !== undefined;
     const head = `<td class="wl-sym"><button class="wl-bookmark${bm ? " on" : ""}" data-bookmark="${esc(q.symbol)}"
-        title="${esc(bmTitle)}" ${bm ? `style="background:${BOOKMARK_HEX[bm]}"` : ""}></button>${symIcon(q.symbol)}<span class="wl-sym-name">${esc(q.symbol)}</span>${hasQuote ? `<span class="wl-delay-dot" title="延遲資料（非即時行情）"></span>` : ""}</td>`;
+        title="${esc(bmTitle)}" ${bm ? `style="background:${BOOKMARK_HEX[bm]}"` : ""}></button>${symIcon(q.symbol)}<span class="wl-sym-name">${esc(q.symbol)}</span>${hasQuote && !q.realtime ? `<span class="wl-delay-dot" title="延遲資料（非即時行情）"></span>` : ""}</td>`;
     const del = `<button class="wl-del" data-del="${esc(q.symbol)}" title="從清單移除 ${esc(q.symbol)}">×</button>`;
     const sel = [q.symbol === activeSymbol ? "selected" : "",
       q.symbol === state.highlightSymbol ? "wl-highlight" : ""].filter(Boolean).join(" ");
@@ -2037,11 +2055,11 @@ function renderDetail(cell) {
     return;
   }
   const m = cell.data.meta;
-  const q = replaying ? null : state.quotes.get(m.symbol);
   const cs = cell.displayCandles();
   const last = cs.at(-1);
-  const price = replaying ? last?.close : q?.price ?? m.price;
-  const prev = replaying ? cs.at(-2)?.close : q?.prev_close ?? m.prev_close;
+  const now = livePrice(m);
+  const price = replaying ? last?.close : now.price;
+  const prev = replaying ? cs.at(-2)?.close : now.prev;
   const chg = Pure.isFiniteNumber(price) && prev ? price - prev : null;
   const d = Pure.changeDisplay(chg);
   const plus = d.value > 0 ? "+" : "";
@@ -2055,7 +2073,7 @@ function renderDetail(cell) {
     set(chips, priceHtml, fmtTime(last?.time), "", [["成交量", fmtVol(last?.volume)], ["前一根收盤", fmt(prev)]]);
     return;
   }
-  set(chips, priceHtml, `最後更新 ${fmtTimeTaipei(m.market_time)}`,
+  set(chips, priceHtml, `最後更新 ${fmtTimeTaipei(now.time)}${now.realtime ? "（Finnhub 即時）" : ""}`,
     rangeBarHtml("Day's range", price, m.day_low, m.day_high)
       + rangeBarHtml("52wk range", price, m.week52_low, m.week52_high),
     [["成交量", fmtVol(m.volume)],
@@ -3092,7 +3110,38 @@ function openAlertDialog() {
   $("alert-price").value = price ? price.toFixed(2) : "";
   $("alert-price").select();
 }
+async function openFinnhubDialog() {
+  openModal("finnhub-dialog");
+  $("finnhub-key").value = "";
+  $("finnhub-status").textContent = "";
+  try {
+    const on = await invoke("finnhub_key_status");
+    $("finnhub-status").textContent = on ? "目前狀態：已設定，現價使用 Finnhub" : "目前狀態：未設定，現價使用 Yahoo";
+    $("finnhub-remove").classList.toggle("hidden", !on);
+  } catch (e) { $("finnhub-status").textContent = `狀態讀取失敗：${e}`; }
+  $("finnhub-key").focus();
+}
+async function saveFinnhubKey(key) {
+  const buttons = [$("finnhub-save"), $("finnhub-remove")];
+  buttons.forEach((b) => { b.disabled = true; });
+  $("finnhub-status").textContent = key ? "驗證中…" : "移除中…";
+  try {
+    const on = await invoke("finnhub_key_set", { key });
+    closeModals();
+    toast(on ? "Finnhub 金鑰已儲存，現價改用即時報價" : "已移除 Finnhub 金鑰，現價改用 Yahoo");
+    refreshQuotes();
+  } catch (e) {
+    $("finnhub-status").textContent = `未儲存：${e}`;
+  } finally {
+    $("finnhub-key").value = ""; // 不在畫面上留金鑰
+    buttons.forEach((b) => { b.disabled = false; });
+  }
+}
 function initToolbar() {
+  const submitKey = () => { const k = $("finnhub-key").value.trim(); if (k) saveFinnhubKey(k); };
+  $("finnhub-save").addEventListener("click", submitKey);
+  $("finnhub-key").addEventListener("keydown", (e) => { if (e.key === "Enter") submitKey(); });
+  $("finnhub-remove").addEventListener("click", () => saveFinnhubKey(""));
   $("btn-menu").addEventListener("click", () => openMenu($("btn-menu"), [
     { label: "深色主題", active: state.theme === "dark", icon: state.theme === "dark" ? "check" : null, onClick: toggleTheme },
     {
@@ -3105,6 +3154,7 @@ function initToolbar() {
         saveUiState();
       },
     },
+    { label: "Finnhub 即時報價…", onClick: openFinnhubDialog },
     {
       label: "全螢幕", active: !!document.fullscreenElement, icon: document.fullscreenElement ? "check" : null,
       onClick: async () => {

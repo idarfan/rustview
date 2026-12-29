@@ -1,7 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use rustview_core::bundle::{build_bundle, infer_interval, is_intraday_interval};
-use rustview_core::db::{Alert, Db, Drawing};
+use rustview_core::db::{Alert, Db, Drawing, FINNHUB_KEY_SETTING};
+use rustview_core::finnhub;
 use rustview_core::indicators::heikin_ashi;
 use rustview_core::logo::{self, LogoResult};
 use rustview_core::models::{
@@ -82,6 +83,22 @@ fn validate_symbol_arg(symbol: &str) -> CmdResult<String> {
     let symbol = yahoo::normalize_symbol(symbol);
     rustview_core::db::validate_symbol(&symbol).map_err(|e| format!("{e:#}"))?;
     Ok(symbol)
+}
+
+macro_rules! db_cmd {
+    ($state:expr, $body:expr) => {{
+        let guard = $state.db.lock().map_err(|_| "資料庫鎖定失敗".to_string())?;
+        match guard.as_ref() {
+            Some(db) => match $body(db) {
+                Ok(v) => Ok(v),
+                Err(e) => err(e),
+            },
+            None => Err($state
+                .db_error
+                .clone()
+                .unwrap_or_else(|| "資料庫未開啟".to_string())),
+        }
+    }};
 }
 
 #[derive(Serialize)]
@@ -204,8 +221,18 @@ async fn analyze(
     .map_err(|e| format!("背景工作失敗：{e}"))
 }
 
+#[derive(Serialize)]
+struct QuotesResponse {
+    quotes: Vec<Quote>,
+    /// 即時來源的問題（金鑰失效、超額）；報價本身已由 Yahoo 補上
+    notice: Option<String>,
+}
+
 #[tauri::command]
-async fn fetch_quotes(symbols: Vec<String>) -> CmdResult<Vec<Quote>> {
+async fn fetch_quotes(
+    state: State<'_, AppState>,
+    symbols: Vec<String>,
+) -> CmdResult<QuotesResponse> {
     if symbols.len() > MAX_QUOTE_SYMBOLS {
         return Err(format!(
             "報價代號過多（{}，上限 {MAX_QUOTE_SYMBOLS}）",
@@ -215,11 +242,41 @@ async fn fetch_quotes(symbols: Vec<String>) -> CmdResult<Vec<Quote>> {
     if symbols.iter().any(|s| s.chars().count() > 32) {
         return Err("報價代號過長（上限 32 字元）".to_string());
     }
+    // 讀不到金鑰（資料庫未開啟等）就只用 Yahoo
+    let key = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|db| db.finnhub_key().ok().flatten()));
     tauri::async_runtime::spawn_blocking(move || {
-        yahoo::fetch_quotes(&symbols).map_err(|e| format!("{e:#}"))
+        let (quotes, notice) =
+            finnhub::fetch_quotes(key.as_deref(), &symbols).map_err(|e| format!("{e:#}"))?;
+        Ok(QuotesResponse { quotes, notice })
     })
     .await
     .map_err(|e| format!("背景工作失敗：{e}"))?
+}
+
+/// 是否已設定 Finnhub 金鑰（金鑰內容不回傳前端）
+#[tauri::command]
+fn finnhub_key_status(state: State<AppState>) -> CmdResult<bool> {
+    db_cmd!(state, |db: &Db| db.finnhub_key()).map(|k| k.is_some())
+}
+
+/// 驗證並儲存 Finnhub 金鑰；空字串 = 移除
+#[tauri::command]
+async fn finnhub_key_set(state: State<'_, AppState>, key: String) -> CmdResult<bool> {
+    let key = key.trim().to_string();
+    if !key.is_empty() {
+        let candidate = key.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            finnhub::check_key(&candidate).map_err(|e| format!("{e:#}"))
+        })
+        .await
+        .map_err(|e| format!("背景工作失敗：{e}"))??;
+    }
+    let value = (!key.is_empty()).then_some(key.as_str());
+    db_cmd!(state, |db: &Db| db.set_finnhub_key(value)).map(|()| value.is_some())
 }
 
 #[tauri::command]
@@ -234,22 +291,6 @@ async fn search_symbols(query: String) -> CmdResult<Vec<SearchHit>> {
     })
     .await
     .map_err(|e| format!("背景工作失敗：{e}"))?
-}
-
-macro_rules! db_cmd {
-    ($state:expr, $body:expr) => {{
-        let guard = $state.db.lock().map_err(|_| "資料庫鎖定失敗".to_string())?;
-        match guard.as_ref() {
-            Some(db) => match $body(db) {
-                Ok(v) => Ok(v),
-                Err(e) => err(e),
-            },
-            None => Err($state
-                .db_error
-                .clone()
-                .unwrap_or_else(|| "資料庫未開啟".to_string())),
-        }
-    }};
 }
 
 /// 公司 logo：先查本機快取（SQLite symbol_logos），未命中才連 TradingView
@@ -581,6 +622,9 @@ async fn fetch_dividend(
 
 #[tauri::command]
 fn get_setting(state: State<AppState>, key: String) -> CmdResult<Option<String>> {
+    if key.trim().eq_ignore_ascii_case(FINNHUB_KEY_SETTING) {
+        return Err("此設定不可讀取".to_string());
+    }
     db_cmd!(state, |db: &Db| db.get_setting(&key))
 }
 
@@ -986,6 +1030,8 @@ fn main() {
             fetch_chart,
             analyze,
             fetch_quotes,
+            finnhub_key_status,
+            finnhub_key_set,
             search_symbols,
             fetch_logos,
             fetch_dividend,

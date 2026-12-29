@@ -103,6 +103,9 @@ pub struct Quote {
     /// 本程式抓到 extended_price 的時間（unix 秒），介面標示抓取時間與新舊
     #[serde(default)]
     pub extended_price_fetched_at: Option<i64>,
+    /// true = 現價來自 Finnhub 即時報價；false = Yahoo（可能延遲）
+    #[serde(default)]
+    pub realtime: bool,
     /// 查無報價時為 Some(原因)，介面明示，不丟列
     pub error: Option<String>,
 }

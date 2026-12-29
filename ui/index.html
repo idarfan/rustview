@@ -168,6 +168,16 @@
   </div>
 </div>
 
+<div id="finnhub-dialog" class="modal hidden">
+  <div class="modal-card small">
+    <div class="modal-head"><h3>Finnhub 即時報價</h3><button class="icon-btn" data-icon="close" data-close title="關閉"></button></div>
+    <p id="finnhub-status" class="muted"></p>
+    <input id="finnhub-key" type="password" placeholder="貼上 API key" autocomplete="off" spellcheck="false" maxlength="80">
+    <p class="muted">金鑰只存在這台電腦的 RustView 資料庫（未加密），不會上傳。K 線仍使用 Yahoo。</p>
+    <div class="modal-btns"><button id="finnhub-remove">移除金鑰</button><button id="finnhub-save" class="primary">驗證並儲存</button></div>
+  </div>
+</div>
+
 <div id="toasts"></div>
 
 <script src="vendor/lightweight-charts/lightweight-charts.standalone.production.js"></script>

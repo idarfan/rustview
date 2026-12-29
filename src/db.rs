@@ -77,6 +77,9 @@ pub fn normalize_symbol_input(symbol: &str) -> String {
     symbol.trim().to_uppercase()
 }
 
+/// Finnhub 金鑰的設定名；只能經 finnhub_key／set_finnhub_key 存取，通用設定指令讀寫皆拒
+pub const FINNHUB_KEY_SETTING: &str = "finnhub_api_key";
+
 /// 內部旗標 key：外部 set_setting 不可覆寫（覆寫會使種子復活/遷移重跑）。
 /// 含已知旗標與 *_seeded / *_migrated 後綴（大小寫不敏感）。
 pub fn is_internal_setting_key(key: &str) -> bool {
@@ -89,6 +92,7 @@ pub fn is_internal_setting_key(key: &str) -> bool {
             | "watchlists_migrated"
             | "watchlists_migrated_v012"
             | "flags_migrated_v016"
+            | FINNHUB_KEY_SETTING
     ) || k.ends_with("_seeded")
         || k.ends_with("_migrated")
         || k.ends_with("_migrated_v011")
@@ -361,6 +365,22 @@ impl Db {
         })
     }
 
+    pub fn finnhub_key(&self) -> Result<Option<String>> {
+        self.get_setting(FINNHUB_KEY_SETTING)
+    }
+    /// None = 移除金鑰
+    pub fn set_finnhub_key(&self, key: Option<&str>) -> Result<()> {
+        match key {
+            Some(k) => self.0.execute(
+                "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+                params![FINNHUB_KEY_SETTING, k],
+            )?,
+            None => self
+                .0
+                .execute("DELETE FROM settings WHERE key=?1", params![FINNHUB_KEY_SETTING])?,
+        };
+        Ok(())
+    }
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         // 內部旗標由程式以直接 SQL 維護，外部寫入一律拒絕
         if is_internal_setting_key(key) {

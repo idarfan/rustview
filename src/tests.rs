@@ -1983,3 +1983,164 @@ fn get_json_retries_transient_failures_only() {
     assert!(err.to_string().contains("代號不存在"));
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+/// 報價每批最多 20 檔，且不漏檔
+#[test]
+fn spark_batches_respect_symbol_limit() {
+    let symbols: Vec<String> = (0..45).map(|i| format!("S{i}")).collect();
+    let batches = spark_urls(&symbols);
+    let sizes: Vec<usize> = batches.iter().map(|(c, _)| c.len()).collect();
+    assert_eq!(sizes, vec![20, 20, 5]);
+    let joined: Vec<String> = batches.iter().flat_map(|(c, _)| c.to_vec()).collect();
+    assert_eq!(joined, symbols);
+    assert!(batches[2].1.contains("symbols=S40,S41,S42,S43,S44&"));
+}
+
+/* ---------- Finnhub 即時報價 ---------- */
+
+/// 模擬 Finnhub：依代號回應，並記錄收到的請求
+fn mock_finnhub() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let auth = req.to_lowercase().contains("x-finnhub-token: goodkey1234");
+            let (status, body) = if !auth {
+                ("401 Unauthorized", r#"{"error":"Invalid API key."}"#)
+            } else if req.contains("symbol=LIMIT") {
+                ("429 Too Many Requests", r#"{"error":"API limit reached."}"#)
+            } else if req.contains("symbol=NONE") {
+                (
+                    "200 OK",
+                    r#"{"c":0,"d":null,"dp":null,"h":0,"l":0,"o":0,"pc":0,"t":0}"#,
+                )
+            } else {
+                (
+                    "200 OK",
+                    r#"{"c":110,"d":10,"dp":10,"h":111,"l":99,"o":100,"pc":100,"t":2000}"#,
+                )
+            };
+            log.lock().unwrap().push(req);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (base, seen)
+}
+
+fn yahoo_quote(symbol: &str, price: f64, time: i64) -> crate::models::Quote {
+    let mut q = missing_quote(symbol);
+    q.error = None;
+    q.price = Some(price);
+    q.prev_close = Some(90.0);
+    q.volume = Some(5.0);
+    q.market_time = Some(time);
+    q
+}
+
+#[test]
+fn finnhub_overlays_yahoo_and_falls_back() {
+    use crate::finnhub::*;
+    let (base, seen) = mock_finnhub();
+    let limiter = std::sync::Mutex::new(Limiter::default());
+    let symbols: Vec<String> = ["AAPL", "^VIX", "NONE", "BRK-B", "NEWER"]
+        .map(String::from)
+        .to_vec();
+    let (live, notice) = fetch_live_at(&base, "goodkey1234", &symbols, &limiter);
+    assert!(notice.is_none());
+    assert!(live[0].is_some() && live[3].is_some());
+    assert!(live[1].is_none(), "指數不送 Finnhub");
+    assert!(live[2].is_none(), "全 0 = 查無，不當成價格");
+    let reqs = seen.lock().unwrap().join("\n");
+    assert!(reqs.contains("symbol=BRK.B") && !reqs.contains("VIX"));
+    assert!(!reqs.contains("token="), "金鑰只放標頭，不進網址");
+
+    let yahoo = vec![
+        yahoo_quote("AAPL", 105.0, 1000),
+        yahoo_quote("^VIX", 15.0, 1000),
+        yahoo_quote("NONE", 7.0, 1000),
+        yahoo_quote("BRK-B", 105.0, 1000),
+        yahoo_quote("NEWER", 120.0, 3000),
+    ];
+    let q = merge(&symbols, Ok(yahoo), &live).unwrap();
+    approx(q[0].price, 110.0);
+    approx(q[0].change, 10.0);
+    approx(q[0].change_pct, 10.0);
+    approx(q[0].volume, 5.0); // 成交量仍取自 Yahoo
+    assert!(q[0].realtime && q[3].realtime);
+    approx(q[1].price, 15.0);
+    approx(q[2].price, 7.0);
+    approx(q[4].price, 120.0); // Yahoo 較新時不被舊價蓋掉
+    assert!(!q[1].realtime && !q[2].realtime && !q[4].realtime);
+
+    // Yahoo 整批失敗：有即時價的仍顯示，其餘標示查無
+    let q = merge(&symbols, Err(anyhow::anyhow!("斷線")), &live).unwrap();
+    approx(q[0].price, 110.0);
+    assert!(q[0].error.is_none() && q[1].error.is_some());
+    // 兩邊都沒有才算失敗
+    assert!(merge(&symbols, Err(anyhow::anyhow!("斷線")), &[None; 5]).is_err());
+}
+
+#[test]
+fn finnhub_auth_and_rate_limit_handling() {
+    use crate::finnhub::*;
+    let (base, seen) = mock_finnhub();
+    let limiter = std::sync::Mutex::new(Limiter::default());
+    let one = |s: &str| vec![s.to_string()];
+    let (live, notice) = fetch_live_at(&base, "wrongkey1234", &one("AAPL"), &limiter);
+    assert!(live[0].is_none() && notice.unwrap().contains("失效"));
+    // 429 後冷卻，不再送出請求
+    let (_, notice) = fetch_live_at(&base, "goodkey1234", &one("LIMIT"), &limiter);
+    assert!(notice.unwrap().contains("額度"));
+    let before = seen.lock().unwrap().len();
+    let (live, notice) = fetch_live_at(&base, "goodkey1234", &one("AAPL"), &limiter);
+    assert!(live[0].is_none() && notice.is_none());
+    assert_eq!(seen.lock().unwrap().len(), before);
+
+    assert!(check_key_at(&base, "goodkey1234").is_ok());
+    let err = check_key_at(&base, "wrongkey1234").unwrap_err().to_string();
+    assert!(
+        err.contains("不接受") && !err.contains("wrongkey"),
+        "錯誤訊息不含金鑰"
+    );
+    for bad in ["", "short", "has space in key", "\"quoted12345\""] {
+        assert!(validate_key(bad).is_err());
+    }
+}
+
+#[test]
+fn finnhub_limiter_stays_under_quota() {
+    use crate::finnhub::Limiter;
+    use std::time::{Duration, Instant};
+    let mut l = Limiter::default();
+    let t = Instant::now();
+    let at = |s: u64| t + Duration::from_secs(s);
+    assert_eq!(l.take(25, t), 25);
+    assert_eq!(l.take(25, at(30)), 25);
+    assert_eq!(l.take(25, at(45)), 0, "一分鐘內滿 50 次");
+    assert_eq!(l.take(25, at(60)), 25, "舊的過期後釋出");
+    l.block(at(60));
+    assert_eq!(l.take(1, at(100)), 0);
+    assert_eq!(l.take(1, at(121)), 1);
+}
+
+#[test]
+fn finnhub_key_isolated_from_generic_settings() {
+    let db = Db::open_in_memory().unwrap();
+    assert_eq!(db.finnhub_key().unwrap(), None);
+    db.set_finnhub_key(Some("goodkey1234")).unwrap();
+    assert_eq!(db.finnhub_key().unwrap().as_deref(), Some("goodkey1234"));
+    assert!(db.set_setting("finnhub_api_key", "x").is_err());
+    db.set_finnhub_key(None).unwrap();
+    assert_eq!(db.finnhub_key().unwrap(), None);
+}

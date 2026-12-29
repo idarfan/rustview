@@ -44,7 +44,7 @@ pub fn interval_range(interval: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// 全程共用一個 client：重用連線，不必每次請求都重載系統憑證與重做 TLS 交握。
-fn client() -> Result<&'static reqwest::blocking::Client> {
+pub(crate) fn client() -> Result<&'static reqwest::blocking::Client> {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     if let Some(c) = CLIENT.get() {
         return Ok(c);
@@ -212,6 +212,7 @@ fn get_json_once(url: &str) -> std::result::Result<Value, (anyhow::Error, bool)>
         // Yahoo 錯誤格式：{"chart":{"error":{"code":..,"description":..}}}
         let desc = value
             .pointer("/chart/error/description")
+            .or_else(|| value.pointer("/spark/error/description"))
             .or_else(|| value.pointer("/finance/error/description"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
@@ -512,6 +513,29 @@ pub fn fetch_chart(symbol: &str, interval: &str, pre_post: bool) -> Result<Chart
     Ok(data)
 }
 
+/// 查無報價的列（介面明示，不丟列）
+pub(crate) fn missing_quote(s: &str) -> Quote {
+    Quote {
+        symbol: s.to_string(),
+        name: String::new(),
+        price: None,
+        prev_close: None,
+        change: None,
+        change_pct: None,
+        volume: None,
+        day_high: None,
+        day_low: None,
+        market_time: None,
+        pre_price: None,
+        post_price: None,
+        extended_price: None,
+        extended_price_time: None,
+        extended_price_fetched_at: None,
+        realtime: false,
+        error: Some("查無報價".into()),
+    }
+}
+
 /// 解析 spark 批次報價。壞代號在結果中消失 → 補一列 error 明示。
 pub fn parse_spark(value: &Value, requested: &[String]) -> Vec<Quote> {
     let mut by_symbol: std::collections::HashMap<String, Quote> = Default::default();
@@ -551,6 +575,7 @@ pub fn parse_spark(value: &Value, requested: &[String]) -> Vec<Quote> {
                     extended_price: f64_at(meta, "fulldayPrice"),
                     extended_price_time: None, // 來源無成交時間戳，不假造
                     extended_price_fetched_at: None, // fetch_quotes 蓋抓取時間
+                    realtime: false,
                     error: None,
                 },
             );
@@ -560,24 +585,26 @@ pub fn parse_spark(value: &Value, requested: &[String]) -> Vec<Quote> {
     requested
         .iter()
         .map(|s| {
-            by_symbol.get(s).cloned().unwrap_or_else(|| Quote {
-                symbol: s.clone(),
-                name: String::new(),
-                price: None,
-                prev_close: None,
-                change: None,
-                change_pct: None,
-                volume: None,
-                day_high: None,
-                day_low: None,
-                market_time: None,
-                pre_price: None,
-                post_price: None,
-                extended_price: None,
-                extended_price_time: None,
-                extended_price_fetched_at: None,
-                error: Some("查無報價".into()),
-            })
+            by_symbol
+                .get(s)
+                .cloned()
+                .unwrap_or_else(|| missing_quote(s))
+        })
+        .collect()
+}
+
+/// spark 一次最多 20 檔，超過整批回 HTTP 400（2026-12-29 實測）
+const SPARK_MAX_SYMBOLS: usize = 20;
+
+pub(crate) fn spark_urls(symbols: &[String]) -> Vec<(&[String], String)> {
+    symbols
+        .chunks(SPARK_MAX_SYMBOLS)
+        .map(|chunk| {
+            let url = format!(
+                "https://query1.finance.yahoo.com/v7/finance/spark?symbols={}&range=1d&interval=1d",
+                encode(&chunk.join(","))
+            );
+            (chunk, url)
         })
         .collect()
 }
@@ -585,11 +612,7 @@ pub fn parse_spark(value: &Value, requested: &[String]) -> Vec<Quote> {
 pub fn fetch_quotes(symbols: &[String]) -> Result<Vec<Quote>> {
     let normalized: Vec<String> = symbols.iter().map(|s| normalize_symbol(s)).collect();
     let mut out = Vec::new();
-    for chunk in normalized.chunks(25) {
-        let url = format!(
-            "https://query1.finance.yahoo.com/v7/finance/spark?symbols={}&range=1d&interval=1d",
-            encode(&chunk.join(","))
-        );
+    for (chunk, url) in spark_urls(&normalized) {
         let value = get_json(&url)?;
         let fetched_at = now_unix();
         let mut quotes = parse_spark(&value, chunk);
