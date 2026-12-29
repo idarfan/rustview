@@ -33,7 +33,7 @@ pub fn interval_range(interval: &str) -> Option<(&'static str, &'static str)> {
         "1m" => ("1m", "5d"),
         "5m" => ("5m", "1mo"),
         "15m" => ("15m", "1mo"),
-        "30m" => ("30m", "1mo"),
+        "30m" => ("30m", "58d"), // 1M 區間之前要留 Env 100 等長週期指標的暖身資料
         "60m" | "1h" => ("60m", "1y"),
         "4h" => ("60m", "1y"), // 抓 60m 後 Rust 聚合
         "1d" => ("1d", "5y"),
@@ -51,7 +51,10 @@ fn client() -> Result<&'static reqwest::blocking::Client> {
     }
     let built = reqwest::blocking::Client::builder()
         .user_agent(UA)
-        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(15))
+        // 閒置連線早於伺服器關閉前先丟，免得 30 秒後刷新撞到已斷的連線
+        .pool_idle_timeout(Duration::from_secs(15))
         .build()
         .context("建立 HTTP client 失敗")?;
     Ok(CLIENT.get_or_init(|| built))
@@ -168,19 +171,43 @@ pub(crate) fn get_json_public(url: &str) -> Result<Value> {
     get_json(url)
 }
 fn get_json(url: &str) -> Result<Value> {
-    let resp = client()?.get(url).send().map_err(|e| {
+    // 斷線、逾時、限流與伺服器錯誤多為暫時性，稍候重試；其餘錯誤直接回報
+    const RETRY_DELAYS_MS: [u64; 2] = [400, 1500];
+    let mut delays = RETRY_DELAYS_MS.iter();
+    loop {
+        match get_json_once(url) {
+            Ok(v) => return Ok(v),
+            Err((e, transient)) => match delays.next() {
+                Some(ms) if transient => std::thread::sleep(Duration::from_millis(*ms)),
+                _ => return Err(e),
+            },
+        }
+    }
+}
+
+/// 單次請求；錯誤附帶「是否為暫時性」。
+fn get_json_once(url: &str) -> std::result::Result<Value, (anyhow::Error, bool)> {
+    let client = client().map_err(|e| (e, false))?;
+    let resp = client.get(url).send().map_err(|e| {
         let mut msg = format!("網路失敗：{e}");
         let mut src = std::error::Error::source(&e);
         while let Some(s) = src {
             msg.push_str(&format!(" / {s}"));
             src = s.source();
         }
-        anyhow!(msg)
+        (anyhow!(msg), true)
     })?;
     let status = resp.status();
-    let text = resp.text().map_err(|e| anyhow!("讀取回應失敗：{e}"))?;
-    let value: Value =
-        serde_json::from_str(&text).map_err(|_| anyhow!("資料來源回應非 JSON（HTTP {status}）"))?;
+    let transient = status.as_u16() == 429 || status.is_server_error();
+    let text = resp
+        .text()
+        .map_err(|e| (anyhow!("讀取回應失敗：{e}"), true))?;
+    let value: Value = serde_json::from_str(&text).map_err(|_| {
+        (
+            anyhow!("資料來源回應非 JSON（HTTP {status}）"),
+            transient || status.is_success(),
+        )
+    })?;
     if !status.is_success() {
         // Yahoo 錯誤格式：{"chart":{"error":{"code":..,"description":..}}}
         let desc = value
@@ -188,10 +215,12 @@ fn get_json(url: &str) -> Result<Value> {
             .or_else(|| value.pointer("/finance/error/description"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if status.as_u16() == 404 {
-            return Err(anyhow!("代號不存在或已下市（{desc}）"));
-        }
-        return Err(anyhow!("資料來源錯誤 HTTP {status}：{desc}"));
+        let err = if status.as_u16() == 404 {
+            anyhow!("代號不存在或已下市（{desc}）")
+        } else {
+            anyhow!("資料來源錯誤 HTTP {status}：{desc}")
+        };
+        return Err((err, transient));
     }
     Ok(value)
 }

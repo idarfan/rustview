@@ -1947,3 +1947,39 @@ fn ma_drawn_only_when_enabled() {
     let names: Vec<&str> = b.overlay.iter().map(|l| l.name.as_str()).collect();
     assert_eq!(names, vec!["MA5", "MA60"]);
 }
+
+/// 暫時性錯誤自動重試；404 等確定錯誤不重試
+#[test]
+fn get_json_retries_transient_failures_only() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let serve = |replies: Vec<&'static str>| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.read(&mut [0u8; 2048]);
+                let _ = stream.write_all(reply.as_bytes()); // 空字串 = 直接斷線
+            }
+        });
+        (url, hits)
+    };
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{\"a\": 1}";
+    const BUSY: &str =
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    const GONE: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
+    let (url, hits) = serve(vec!["", BUSY, OK]);
+    assert_eq!(crate::yahoo::get_json_public(&url).unwrap()["a"], 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+    let (url, hits) = serve(vec![GONE, OK]);
+    let err = crate::yahoo::get_json_public(&url).unwrap_err();
+    assert!(err.to_string().contains("代號不存在"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}

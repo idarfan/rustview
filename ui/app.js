@@ -139,6 +139,13 @@ function toast(msg, isError) {
 }
 /* 背景作業（自動刷新等）的錯誤：同類 5 分鐘內只通知一次 */
 const softErrorAt = new Map();
+/* 自動刷新偶爾失敗一次時畫面仍有上次的資料，連續失敗兩次才通知 */
+const refreshFails = new Map();
+function refreshResult(kind, error) {
+  const fails = error ? (refreshFails.get(kind) || 0) + 1 : 0;
+  refreshFails.set(kind, fails);
+  if (fails >= 2) softError(`${kind}，畫面為先前資料，會繼續自動重試`, error);
+}
 function softError(kind, e) {
   const now = Date.now();
   if (now - (softErrorAt.get(kind) ?? -Infinity) < 300_000) return;
@@ -1153,6 +1160,7 @@ async function loadCell(cell, opts = {}) {
       symbol, interval, prePost, settings: state.settings,
     });
     if (seq !== cell.seq || !state.cells.includes(cell)) return; // 過期丟棄
+    refreshResult("圖表自動刷新失敗", null);
     // 抓取期間改過指標設定：自動刷新的舊結果直接捨棄，手動載入則稍後重算
     const staleSettings = settingsSeq !== state.seq.settings;
     if (staleSettings && opts.silent) return;
@@ -1187,7 +1195,7 @@ async function loadCell(cell, opts = {}) {
   } catch (e) {
     if (seq !== cell.seq) return;
     if (opts.silent) { // F11 自動刷新失敗不狂跳 toast，狀態列明說（僅作用中格）
-      softError("自動刷新失敗", e);
+      refreshResult("圖表自動刷新失敗", e);
       return;
     }
     // 舊代號的資料不可留著冒充新代號（詳情、提醒預設價都會讀到）
@@ -1761,6 +1769,7 @@ async function refreshQuotes(opts = {}) {
   try {
     const quotes = await invoke("fetch_quotes", { symbols });
     if (seq !== state.seq.quotes) return;
+    refreshResult("報價自動刷新失敗", null);
     for (const q of quotes) {
       state.quotes.set(q.symbol, q);
       // v0.1.1：回放中不更新提醒基準，穿越不被消耗，退出回放首次刷新仍觸發
@@ -1779,7 +1788,7 @@ async function refreshQuotes(opts = {}) {
     }
   } catch (e) {
     if (seq !== state.seq.quotes) return;
-    if (opts.silent) softError("報價刷新失敗", e);
+    if (opts.silent) refreshResult("報價自動刷新失敗", e);
     else toast(`報價刷新失敗：${e}`, true);
   }
 }
@@ -2097,6 +2106,7 @@ async function loadTA(opts = {}) {
       symbol, interval, prePost: state.prePost, settings: state.settings,
     });
     if (seq !== state.seq.ta) return;
+    refreshResult("技術分析自動刷新失敗", null);
     if (state.cells[state.activeCell]?.symbol !== symbol) return;
     if ((state.taInterval || state.cells[state.activeCell]?.interval) !== interval) return;
     renderTA(data.rating, symbol, interval, { fromLoadTA: true });
@@ -2104,7 +2114,7 @@ async function loadTA(opts = {}) {
     if (seq !== state.seq.ta) return;
     $("ta-note").textContent = `技術分析載入失敗（${symbol} ${INTERVAL_LABEL[interval]}）：${e}`;
     if (!opts.silent) toast(`技術分析載入失敗：${e}`, true);
-    else softError("技術分析自動刷新失敗", e);
+    else refreshResult("技術分析自動刷新失敗", e);
   }
 }
 

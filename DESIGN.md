@@ -9,7 +9,7 @@
 ## 資料來源
 | 用途 | 端點 | 注意 |
 | --- | --- | --- |
-| K 線 | Yahoo `v8/finance/chart` | `range=max` 會把月線降成季線，須用 `period1`／`period2`；30 分線最多約 60 天 |
+| K 線 | Yahoo `v8/finance/chart` | `range=max` 會把月線降成季線，須用 `period1`／`period2`；30 分線抓 58 個交易日，作為長週期指標的暖身資料 |
 | 報價、昨收 | Yahoo `v7/finance/spark` | `range=1d` 的 `chartPreviousClose` 才是昨收；不存在的代號會直接從結果消失 |
 | 搜尋 | Yahoo `v1/finance/search` | 只留美股交易所與指數 |
 | 股利 | chart API `events=div` | 只有歷史，下次除息為推估 |
