@@ -95,10 +95,13 @@ pub fn parse_quote(v: &Value) -> Option<LiveQuote> {
     })
 }
 
-/// 把即時價套到 Yahoo 報價上；即時價比 Yahoo 舊時不套用。名稱、成交量、延長時段價仍取自 Yahoo。
+/// 兩個來源記錄同一筆收盤價的時間會差幾十秒；差距在此範圍內視為同時
+const SAME_TIME_SECS: i64 = 300;
+
+/// 把即時價套到 Yahoo 報價上；即時價明顯比 Yahoo 舊時不套用。名稱、成交量、延長時段價仍取自 Yahoo。
 pub fn apply(quote: &mut Quote, live: &LiveQuote) {
     if let (Some(a), Some(b)) = (live.time, quote.market_time) {
-        if a < b {
+        if a + SAME_TIME_SECS < b {
             return;
         }
     }
@@ -111,7 +114,7 @@ pub fn apply(quote: &mut Quote, live: &LiveQuote) {
         .map(|p| (live.price / p - 1.0) * 100.0);
     quote.day_high = live.day_high.or(quote.day_high);
     quote.day_low = live.day_low.or(quote.day_low);
-    quote.market_time = live.time.or(quote.market_time);
+    quote.market_time = live.time.max(quote.market_time);
     quote.realtime = true;
     quote.error = None;
 }

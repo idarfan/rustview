@@ -1811,6 +1811,20 @@ async function refreshQuotes(opts = {}) {
   }
 }
 
+/* 目前清單的報價來源：固定顯示在 Watchlist 標題列 */
+function quoteSource() {
+  const quotes = state.watchlist.map((s) => state.quotes.get(s)).filter((q) => q?.price && !q.error);
+  const live = quotes.filter((q) => q.realtime).length;
+  if (!quotes.length) return { live, text: "" };
+  if (!live) return { live, text: "Yahoo 延遲" };
+  return { live, text: live === quotes.length ? "Finnhub 即時" : `Finnhub ${live}／Yahoo ${quotes.length - live}` };
+}
+function renderQuoteSource() {
+  const { live, text } = quoteSource();
+  $("wl-source").textContent = text;
+  $("wl-source").classList.toggle("live", live > 0);
+}
+
 /* v0.1.6 Watchlist 拖曳重排狀態（整列拖曳，邊緣自動捲動） */
 let wlDrag = null; // {symbol, startY, active, targetIdx, before, lastY, raf, warned}
 let wlSuppressClickUntil = 0;
@@ -1936,6 +1950,7 @@ async function cycleBookmark(listId, sym) {
 function renderWatchlist() {
   if (wlDrag?.active) return; // 拖曳中刷新不重繪，保住拖曳列與落點
   updateWlSortUi();
+  renderQuoteSource();
   const tbody = document.querySelector("#watchlist tbody");
   let rows = state.watchlist.map((s) => state.quotes.get(s) || { symbol: s, error: state.quotesFailed ? "報價讀取失敗" : "載入中" });
   if (state.bookmarkFilter !== "all") {
@@ -2073,7 +2088,7 @@ function renderDetail(cell) {
     set(chips, priceHtml, fmtTime(last?.time), "", [["成交量", fmtVol(last?.volume)], ["前一根收盤", fmt(prev)]]);
     return;
   }
-  set(chips, priceHtml, `最後更新 ${fmtTimeTaipei(now.time)}${now.realtime ? "（Finnhub 即時）" : ""}`,
+  set(chips, priceHtml, `最後更新 ${fmtTimeTaipei(now.time)}（${now.realtime ? "Finnhub 即時" : "Yahoo 延遲"}）`,
     rangeBarHtml("Day's range", price, m.day_low, m.day_high)
       + rangeBarHtml("52wk range", price, m.week52_low, m.week52_high),
     [["成交量", fmtVol(m.volume)],
@@ -3116,7 +3131,9 @@ async function openFinnhubDialog() {
   $("finnhub-status").textContent = "";
   try {
     const on = await invoke("finnhub_key_status");
-    $("finnhub-status").textContent = on ? "目前狀態：已設定，現價使用 Finnhub" : "目前狀態：未設定，現價使用 Yahoo";
+    $("finnhub-status").textContent = on
+      ? `金鑰已設定。目前清單報價來源：${quoteSource().text || "載入中"}`
+      : "尚未設定金鑰，現價使用 Yahoo（可能延遲）";
     $("finnhub-remove").classList.toggle("hidden", !on);
   } catch (e) { $("finnhub-status").textContent = `狀態讀取失敗：${e}`; }
   $("finnhub-key").focus();
@@ -3138,7 +3155,8 @@ async function saveFinnhubKey(key) {
   }
 }
 function initToolbar() {
-  const submitKey = () => { const k = $("finnhub-key").value.trim(); if (k) saveFinnhubKey(k); };
+  const submitKey = () => { const k = $("finnhub-key").value.trim(); if (k) saveFinnhubKey(k); else $("finnhub-status").textContent = "請先貼上金鑰"; };
+  $("wl-source").addEventListener("click", openFinnhubDialog);
   $("finnhub-save").addEventListener("click", submitKey);
   $("finnhub-key").addEventListener("keydown", (e) => { if (e.key === "Enter") submitKey(); });
   $("finnhub-remove").addEventListener("click", () => saveFinnhubKey(""));

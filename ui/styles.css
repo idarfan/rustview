@@ -115,7 +115,9 @@ body.light .badge.session-badge { color: #9c27b0; }
 #main.right-closed #right-bar { margin-left: 4px; }
 .right-tab { height: 100%; display: flex; flex-direction: column; min-height: 0; }
 .panel-head { flex: none; height: 42px; display: flex; align-items: center; padding: 0 6px 0 8px; }
-.panel-title { display: inline-flex; align-items: center; font-size: 14px; font-weight: 600; padding: 4px; max-width: 210px; }
+#wl-source { padding: 3px 6px; white-space: nowrap; }
+#wl-source.live { color: var(--up); }
+.panel-title { display: inline-flex; align-items: center; font-size: 14px; font-weight: 600; padding: 4px; min-width: 0; }
 .panel-title > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #watchlist-box { flex: none; height: var(--wl-h); display: flex; flex-direction: column; min-height: 0; }
 #wl-scroll, #detail-box, #alerts-list { flex: 1; min-height: 0; overflow-y: auto; }

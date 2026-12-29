@@ -1,4 +1,4 @@
-# RustView — TradingView 致敬版（美股）v0.3.0
+# RustView — TradingView 致敬版（美股）v0.3.1
 
 Rust + Tauri 2 桌面程式，TradingView 式看盤介面，目前只支援美股。設計說明見 `DESIGN.md`。
 
@@ -33,7 +33,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 | --- | --- | --- |
 | 原始碼 | 解壓的 `rustview\` 資料夾 | 只有程式碼與文件，保持乾淨；建置不再往裡面塞 `target` |
 | 編譯快取 | `%LOCALAPPDATA%\rustview-build\target` | `build.ps1` 以 `CARGO_TARGET_DIR` 指定到原始碼外；cargo 中間檔全在這裡，可用 `-Clean` 清掉 |
-| 成品 | 桌面 `rustview-app\`（`-OutDir` 可改） | 建置完成自動複製 `rustview.exe`；`-Installer` 另複製帶版號的 NSIS 安裝程式（如 `RustView_0.3.0_x64-setup.exe`）。日常只需這個資料夾 |
+| 成品 | 桌面 `rustview-app\`（`-OutDir` 可改） | 建置完成自動複製 `rustview.exe`；`-Installer` 另複製帶版號的 NSIS 安裝程式（如 `RustView_0.3.1_x64-setup.exe`）。日常只需這個資料夾 |
 
 - **安裝程式必須在 Windows 上建置**：交付 zip 只含原始碼＋`build.ps1`＋文件，沒有現成安裝程式（Linux 無法產 NSIS／WebView2 安裝包）；在 Windows 跑 `.\build.ps1 -Installer` 即產出並複製到成品資料夾。
 - 舊版（v0.1.4 以前）留在原始碼內的 `target\`、`src-tauri\target\` 已不再使用，`build.ps1` 偵測到會提示大小；加 `-CleanOldTarget` 才會刪（不自動刪使用者檔案），或手動刪。清掉 1.36 GB 這類舊快取不影響程式與資料。刪除防護：`target` 若是 junction／symlink 只刪連結本身、不遞迴刪連結目標；樹內含 junction／symlink 則拒絕刪除並明示，請手動移除連結後重跑。清理在工具鏈檢查通過後才執行，缺工具不會先刪快取。
@@ -81,6 +81,7 @@ node ui/chart-harness.test.js                 # 帶狀填色、logo 重試、頁
 
 架構：根目錄 `rustview_core`（指標、評級、Yahoo 解析、SQLite），`src-tauri` 為 Tauri GUI，`ui/` 純 HTML/CSS/JS 無 Node 建置，圖表用 TradingView lightweight-charts v4.2.3（Apache 2.0，`ui/vendor/` 本地打包）。
 
+- v0.3.1：Watchlist 標題列固定顯示報價來源；修正收盤後 Finnhub 價格可能被當成舊價。
 - v0.3.0：可選用 Finnhub 即時現價（自備金鑰），Yahoo 為備援。
 - v0.2.2：修正清單超過 20 檔時報價全部停在「載入中」。
 - v0.2.1：30 分線多抓歷史，1M 區間左段的長週期指標不再缺一截；網路暫時錯誤自動重試，連續失敗兩次才通知。

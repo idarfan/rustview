@@ -2083,6 +2083,12 @@ fn finnhub_overlays_yahoo_and_falls_back() {
     approx(q[4].price, 120.0); // Yahoo 較新時不被舊價蓋掉
     assert!(!q[1].realtime && !q[2].realtime && !q[4].realtime);
 
+    // 收盤後 Finnhub 時間比 Yahoo 早幾十秒，仍是同一筆收盤價，應採用且時間不倒退
+    let one = [symbols[0].clone()];
+    let q = merge(&one, Ok(vec![yahoo_quote("AAPL", 110.0, 2038)]), &live[..1]).unwrap();
+    assert!(q[0].realtime);
+    assert_eq!(q[0].market_time, Some(2038));
+
     // Yahoo 整批失敗：有即時價的仍顯示，其餘標示查無
     let q = merge(&symbols, Err(anyhow::anyhow!("斷線")), &live).unwrap();
     approx(q[0].price, 110.0);
