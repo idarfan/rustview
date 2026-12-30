@@ -73,7 +73,7 @@ for (const [, name] of html.matchAll(/data-icon="([^"]+)"/g)) {
   assert.ok(new RegExp(`\\b${name}: "M`).test(icons), `missing icon ${name}`);
 }
 const wlHead = html.match(/<table id="watchlist">[\s\S]*?<\/thead>/)[0];
-assert.deepEqual([...wlHead.matchAll(/<th [^>]*>([^<]+)</g)].map((m) => m[1]), ["Symbol", "Last", "Chg", "Chg%"]);
+assert.deepEqual([...wlHead.matchAll(/<th [^>]*>([^<]+)</g)].map((m) => m[1]), ["Symbol", "Last", "Chg", "Chg%", "Vol"]);
 // 成交量疊在主圖，且先於 K 線建立
 assert.ok(app.indexOf('priceScaleId: "volume"') < app.indexOf("addCandlestickSeries"));
 // 已移除的功能不得殘留

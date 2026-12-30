@@ -101,6 +101,7 @@ const state = {
   rightOpen: true,
   wlRatio: 0.5, // Watchlist 佔右欄高度比例
   taExpanded: false,
+  showVol: true, // Watchlist 成交量欄
   alerts: [],
   taInterval: null, // null = 跟隨主圖
   taSymbol: null,
@@ -111,7 +112,7 @@ const state = {
   selectedDrawing: null,
   drawingStacks: new Map(), // symbol -> {undo:[], redo:[]}（B1 綁代號）
   drawingBusy: false,
-  rightWidth: 300,
+  rightWidth: 360,
   subpaneHeights: {}, // 指標名 -> 高度
   logos: new Map(), // symbol -> data URI 或 null（暫態 fallback 首字母）
   logoErrors: new Map(), // symbol -> 失敗原因（title 明示）
@@ -1693,6 +1694,15 @@ function initWatchlistUi() {
           });
         },
       },
+      {
+        label: "顯示成交量", active: state.showVol, icon: state.showVol ? "check" : null,
+        onClick: () => {
+          state.showVol = !state.showVol;
+          if (!state.showVol && state.sortKey === "volume") state.sortKey = null; // 欄位隱藏就不再依它排序
+          renderWatchlist();
+          saveUiState();
+        },
+      },
       "-", { head: "書籤篩選" },
       filter("all", "全部"),
       ...Object.keys(BOOKMARK_HEX).map((k) => filter(k, `${BOOKMARK_LABEL[k]}色`, BOOKMARK_HEX[k])),
@@ -1833,7 +1843,7 @@ let wlDrag = null; // {symbol, startY, active, targetIdx, before, lastY, raf, wa
 let wlSuppressClickUntil = 0;
 
 function updateWlSortUi() {
-  const labels = { symbol: "Symbol", price: "Last", change: "Chg", change_pct: "Chg%" };
+  const labels = { symbol: "Symbol", price: "Last", change: "Chg", change_pct: "Chg%", volume: "Vol" };
   document.querySelectorAll("#watchlist th[data-sort]").forEach((th) => {
     const key = th.dataset.sort;
     th.textContent = labels[key] + (state.sortKey === key ? (state.sortAsc ? " ▲" : " ▼") : "");
@@ -1952,6 +1962,7 @@ async function cycleBookmark(listId, sym) {
 
 function renderWatchlist() {
   if (wlDrag?.active) return; // 拖曳中刷新不重繪，保住拖曳列與落點
+  $("watchlist").classList.toggle("with-vol", state.showVol);
   updateWlSortUi();
   renderQuoteSource();
   const tbody = document.querySelector("#watchlist tbody");
@@ -1975,7 +1986,7 @@ function renderWatchlist() {
   }
   const activeSymbol = state.cells[state.activeCell]?.symbol;
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="4" class="muted">${state.watchlist.length
+    tbody.innerHTML = `<tr><td colspan="5" class="muted">${state.watchlist.length
       ? "此書籤篩選下沒有代號"
       : "清單尚無代號，按 + 新增"}</td></tr>`;
     return;
@@ -1993,18 +2004,19 @@ function renderWatchlist() {
       q.symbol === state.highlightSymbol ? "wl-highlight" : ""].filter(Boolean).join(" ");
     if (state.replay.active) { // 回放遮罩/凍結
       return `<tr data-symbol="${esc(q.symbol)}" class="${sel}">${head}
-        <td colspan="3" class="muted wl-last">—${del}</td></tr>`;
+        <td colspan="${state.showVol ? 4 : 3}" class="muted">—${del}</td></tr>`;
     }
     if (q.error || q.price === null || q.price === undefined) {
       return `<tr data-symbol="${esc(q.symbol)}" class="${sel}">${head}
-        <td colspan="3" class="muted wl-last">${esc(q.error || "查無報價")}${del}</td></tr>`;
+        <td colspan="${state.showVol ? 4 : 3}" class="muted">${esc(q.error || "查無報價")}${del}</td></tr>`;
     }
     const chgDisp = Pure.changeDisplay(q.change);
     const chgPctDisp = Pure.changeDisplay(q.change_pct, "%");
     return `<tr data-symbol="${esc(q.symbol)}" class="${sel}">${head}
       <td>${fmt(q.price)}</td>
       <td class="${chgDisp.cls}">${chgDisp.text}</td>
-      <td class="wl-last ${chgPctDisp.cls}">${chgPctDisp.text}${del}</td></tr>`;
+      <td class="wl-pct ${chgPctDisp.cls}">${chgPctDisp.text}${state.showVol ? "" : del}</td>
+      <td class="wl-vol">${Pure.isFiniteNumber(q.volume) ? fmtVol(q.volume) : "—"}${state.showVol ? del : ""}</td></tr>`;
   }).join("");
   const visibleSymbols = rows.map((q) => q.symbol);
   tbody.querySelectorAll("tr[data-symbol]").forEach((tr) => {
@@ -2914,7 +2926,7 @@ function uiStateData() {
     layoutName: state.layoutName, activeListId: state.activeListId,
     rightWidth: state.rightWidth, rightTab: state.rightTab, rightOpen: state.rightOpen, wlRatio: state.wlRatio,
     subpaneHeights: state.subpaneHeights, gridCols: state.gridCols, gridRows: state.gridRows,
-    taInterval: state.taInterval, taExpanded: state.taExpanded,
+    taInterval: state.taInterval, taExpanded: state.taExpanded, showVol: state.showVol,
   });
 }
 let saveTimer = null;
@@ -2966,11 +2978,13 @@ async function applyUiState(json) {
   state.theme = pick(d.theme, ["dark", "light"], "dark");
   state.compareSymbol = d.compareSymbol || null;
   state.layoutName = d.layoutName || "Unnamed";
-  state.rightWidth = d.layoutVersion >= 4 ? d.rightWidth : 300;
+  // 第一次出現成交量欄時把右欄加寬到放得下，之後照使用者調整的寬度
+  state.rightWidth = d.showVol === undefined ? Math.max(360, d.layoutVersion >= 4 ? d.rightWidth || 0 : 0) : d.rightWidth;
   state.rightTab = pick(d.rightTab, ["watchlist", "alerts"], "watchlist");
   state.rightOpen = d.rightOpen !== false;
   state.wlRatio = d.wlRatio ?? 0.5;
   state.taExpanded = !!d.taExpanded;
+  state.showVol = d.showVol !== false;
   state.subpaneHeights = d.subpaneHeights && typeof d.subpaneHeights === "object" ? d.subpaneHeights : {};
   state.gridCols = Pure.sanitizeGridPair(d.gridCols);
   state.gridRows = Pure.sanitizeGridPair(d.gridRows);
